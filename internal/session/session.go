@@ -8,6 +8,8 @@
 //	Claude Code   → `claude --resume <id>`, the same conversation
 //	anything else → the command is typed in but not run
 //
+// The agent checks for a new server every 3s and records every 30s.
+//
 // Subcommands: agent (launchd runs it), save, relaunch, install, uninstall.
 package session
 
@@ -503,7 +505,8 @@ func exeStamp() string {
 var (
 	settle  = 4 * time.Second  // after a restart, for Rex's shells to start
 	startup = 10 * time.Second // after relaunching, before recording again
-	every   = 30 * time.Second
+	every   = 30 * time.Second // between records
+	poll    = 3 * time.Second  // between checks for a restart: one cheap `rex server status`
 )
 
 // step is one agent pass: if Rex restarted since the last record, relaunch from it first;
@@ -537,17 +540,36 @@ func step(kids children) children {
 	return kids
 }
 
-// agent records every 30s; after a new Rex server starts, it relaunches from the last record first.
+// restarted says whether Rex is up on a server other than the one last recorded.
+func restarted() bool {
+	status, err := rexCall("server", "status", "--json")
+	if err != nil {
+		return false
+	}
+	prev := load()
+	if prev == nil {
+		return false
+	}
+	recorded := str(prev["instance"])
+	return recorded != "" && recorded != str(status["instance_id"])
+}
+
+// agent records every 30s, and checks every 3s for a new Rex server so it relaunches from the
+// last record within seconds of a restart.
 func agent() error {
 	start := exeStamp()
 	kids := children{}
+	var last time.Time
 	for {
 		// A new build was installed: exit and let launchd start it.
 		if exeStamp() != start {
 			return nil
 		}
-		kids = step(kids)
-		time.Sleep(every)
+		if time.Since(last) >= every || restarted() {
+			kids = step(kids)
+			last = time.Now()
+		}
+		time.Sleep(poll)
 	}
 }
 

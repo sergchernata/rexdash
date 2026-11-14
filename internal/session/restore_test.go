@@ -367,3 +367,23 @@ func TestRelaunchHandlesOlderClaudeRecords(t *testing.T) {
 		t.Errorf("sent %q", f.sent["b-claude"])
 	}
 }
+
+// The agent's quick check: only a different server since the last record counts as a restart.
+func TestRestartedComparesServers(t *testing.T) {
+	f := world(t)
+	if restarted() {
+		t.Error("restart reported with nothing recorded")
+	}
+	step(children{})
+	if restarted() {
+		t.Error("restart reported on the same server")
+	}
+	f.instance = "inst-2"
+	if !restarted() {
+		t.Error("new server not noticed")
+	}
+	f.down = true
+	if restarted() {
+		t.Error("restart reported while Rex is down")
+	}
+}
