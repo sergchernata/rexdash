@@ -9,7 +9,7 @@
    }
   ],
   "want": [
-   "cd /Users/me && (claude --resume 1a2b3c4d || claude)",
+   "cd /Users/me && claude --resume 1a2b3c4d || claude",
    true
   ]
  },
@@ -122,7 +122,7 @@
    }
   ],
   "want": [
-   "(claude --resume s || claude)",
+   "claude --resume s || claude",
    true
   ]
  },

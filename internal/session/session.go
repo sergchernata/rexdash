@@ -30,6 +30,10 @@ func home() string { return os.Getenv("HOME") }
 func cacheDir() string     { return filepath.Join(home(), "Library", "Caches", "rexdash") }
 func snapshotPath() string { return filepath.Join(cacheDir(), "session.json") }
 
+// beforeRestartPath keeps the record taken before the last Rex restart: the regular record is
+// replaced moments after a relaunch, and a pane that failed to come back would be lost with it.
+func beforeRestartPath() string { return filepath.Join(cacheDir(), "session.before-restart.json") }
+
 // paneDir is where each running rexdash pane records how it was started, by pid.
 func paneDir() string { return filepath.Join(cacheDir(), "panes") }
 
@@ -163,24 +167,38 @@ func readJSON(path string) map[string]any {
 
 func str(v any) string { s, _ := v.(string); return s }
 
-// classify says what a pane is running, from its foreground process.
-func classify(fg int, args, cwd string) map[string]any {
-	if c := readJSON(filepath.Join(home(), ".claude", "sessions", fmt.Sprintf("%d.json", fg))); c != nil {
-		if id := str(c["sessionId"]); id != "" {
-			d := str(c["cwd"])
+// classify says what a pane is running, from its foreground process group. The group's leader
+// is usually the program itself, but can be a forked shell (a `( … )` subshell or a shell
+// function), with the program as another member, so every member is checked for a record.
+func classify(fg int, procs map[int]proc, cwd string) map[string]any {
+	group := []int{fg}
+	var rest []int
+	for pid, p := range procs {
+		if p.pgid == fg && pid != fg {
+			rest = append(rest, pid)
+		}
+	}
+	sort.Ints(rest)
+	group = append(group, rest...)
+	for _, pid := range group {
+		if c := readJSON(filepath.Join(home(), ".claude", "sessions", fmt.Sprintf("%d.json", pid))); c != nil {
+			if id := str(c["sessionId"]); id != "" {
+				d := str(c["cwd"])
+				if d == "" {
+					d = cwd
+				}
+				return map[string]any{"kind": "claude", "session": id, "cwd": d}
+			}
+		}
+		if p := readJSON(filepath.Join(paneDir(), fmt.Sprintf("%d.json", pid))); p != nil {
+			d := str(p["cwd"])
 			if d == "" {
 				d = cwd
 			}
-			return map[string]any{"kind": "claude", "session": id, "cwd": d}
+			return map[string]any{"kind": "rexdash", "argv": p["argv"], "env": p["env"], "cwd": d}
 		}
 	}
-	if p := readJSON(filepath.Join(paneDir(), fmt.Sprintf("%d.json", fg))); p != nil {
-		d := str(p["cwd"])
-		if d == "" {
-			d = cwd
-		}
-		return map[string]any{"kind": "rexdash", "argv": p["argv"], "env": p["env"], "cwd": d}
-	}
+	args := procs[fg].args
 	if isShell(args) {
 		return map[string]any{"kind": "shell", "cwd": cwd}
 	}
@@ -203,7 +221,9 @@ func relaunchCommand(v map[string]any) (string, bool, bool) {
 			return "", false, false
 		}
 		// A Claude pane nobody typed in has no saved conversation: start a fresh one instead.
-		return cd + "(claude --resume " + shQuote(id) + " || claude)", true, true
+		// No `( … )`: a subshell would lead the foreground group, so Claude would run under a
+		// shell and look like one. `cd && a || b` runs a or b directly as the foreground job.
+		return cd + "claude --resume " + shQuote(id) + " || claude", true, true
 	case "rexdash":
 		argv, ok := v["argv"].([]any)
 		if !ok {
@@ -284,7 +304,9 @@ func capture(kids children) (map[string]any, error) {
 		sid := str(s.(map[string]any)["session_id"])
 		bl, err := rexCall("block", "ls", "-s", sid, "--json")
 		if err != nil {
-			return nil, err
+			// Closed since the listing: skip it rather than lose the whole record.
+			logf("rexdash session: %v\n", err)
+			continue
 		}
 		bs, _ := bl["blocks"].([]any)
 		for _, x := range bs {
@@ -321,7 +343,7 @@ func capture(kids children) (map[string]any, error) {
 	}
 	dirs := procCwds(pids)
 	for _, f := range fgs {
-		what := classify(f.fg, procs[f.fg].args, dirs[f.fg])
+		what := classify(f.fg, procs, dirs[f.fg])
 		m := blocks[f.block].(map[string]any)
 		for k, v := range what {
 			m[k] = v
@@ -346,6 +368,38 @@ func save(snap map[string]any) error {
 }
 
 func load() map[string]any { return readJSON(snapshotPath()) }
+
+// keepBeforeRestart copies the current record aside before a relaunch.
+func keepBeforeRestart() {
+	if b, err := os.ReadFile(snapshotPath()); err == nil {
+		_ = os.WriteFile(beforeRestartPath(), b, 0o644)
+	}
+}
+
+// relaunchable merges the current record with the one from before the last restart: a pane
+// whose program didn't come back is recorded as a shell now, so its earlier entry is used.
+func relaunchable() map[string]any {
+	cur, prev := load(), readJSON(beforeRestartPath())
+	if cur == nil {
+		return prev
+	}
+	merged := map[string]any{}
+	if pb, ok := prev["blocks"].(map[string]any); ok {
+		for id, v := range pb {
+			merged[id] = v
+		}
+	}
+	if cb, ok := cur["blocks"].(map[string]any); ok {
+		for id, v := range cb {
+			if _, _, ok := relaunchCommand(asMap(v)); ok || merged[id] == nil {
+				merged[id] = v
+			}
+		}
+	}
+	return map[string]any{"instance": cur["instance"], "blocks": merged}
+}
+
+func asMap(v any) map[string]any { m, _ := v.(map[string]any); return m }
 
 // relaunch starts each recorded program in its pane, if that pane is now an idle shell.
 func relaunch(snap map[string]any) int {
@@ -428,6 +482,7 @@ func step(kids children) children {
 	}
 	if recorded != "" && recorded != instance {
 		// Rex restarted. Give its shells a moment to start, then bring the programs back.
+		keepBeforeRestart()
 		time.Sleep(settle)
 		logf("rexdash session: relaunched %d panes after restart\n", relaunch(prev))
 		// Let them start before recording, so the next record isn't a page of idle shells.
@@ -541,7 +596,7 @@ func Main(sub string) error {
 		fmt.Printf("recorded %d panes to %s\n", len(s["blocks"].(map[string]any)), snapshotPath())
 		return nil
 	case "relaunch":
-		s := load()
+		s := relaunchable()
 		if s == nil {
 			return errors.New("nothing recorded yet")
 		}

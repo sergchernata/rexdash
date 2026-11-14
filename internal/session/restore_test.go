@@ -2,6 +2,7 @@ package session
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -109,7 +110,7 @@ func TestRelaunchStartsRecordedProgramsInIdlePanes(t *testing.T) {
 		t.Errorf("relaunched %d panes, want 3", n)
 	}
 	want := map[string]string{
-		"b-claude": "cd /w/app && (claude --resume sess-1 || claude)\n",
+		"b-claude": "cd /w/app && claude --resume sess-1 || claude\n",
 		"b-dash":   "cd /w/infra && AWS_PROFILE=prod rexdash logs app --stream web/\n",
 		"b-dev":    "cd /w/web && bun run dev",
 	}
@@ -283,5 +284,70 @@ func TestProcessAndCwdReaders(t *testing.T) {
 	}
 	if len(cwds(nil)) != 0 {
 		t.Error("cwds of no pids not empty")
+	}
+}
+
+// Claude started behind a forked shell (an old `( … )` relaunch) still counts as Claude: the
+// shell leads the foreground group, Claude is another member of it.
+func TestCaptureFindsClaudeBehindASubshell(t *testing.T) {
+	f := world(t)
+	f.procs[100] = proc{100, 150, "login -pflq me /bin/zsh"}
+	f.procs[150] = proc{150, 150, "-zsh"}
+	f.procs[101] = proc{150, 150, "2.1.322"}
+	snap, err := capture(children{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := blockOf(t, snap, "b-claude"); c["kind"] != "claude" || c["session"] != "sess-1" {
+		t.Errorf("claude behind a subshell recorded as %v", c)
+	}
+}
+
+// One session closing mid-record skips it instead of losing the whole record.
+func TestCaptureSkipsASessionThatClosed(t *testing.T) {
+	world(t)
+	inner := rexCall
+	rexCall = func(args ...string) (map[string]any, error) {
+		if args[0] == "block" && args[1] == "ls" {
+			return nil, errors.New(`session target "S1" not found`)
+		}
+		return inner(args...)
+	}
+	snap, err := capture(children{})
+	if err != nil {
+		t.Fatalf("capture failed: %v", err)
+	}
+	if n := len(snap["blocks"].(map[string]any)); n != 0 {
+		t.Errorf("recorded %d blocks from a closed session", n)
+	}
+}
+
+// A pane that didn't come back after a restart is recorded as a shell by the next pass, but
+// `relaunch` still finds it in the record kept from before the restart.
+func TestRelaunchUsesRecordFromBeforeRestart(t *testing.T) {
+	f := world(t)
+	step(children{})
+	f.instance = "inst-2"
+	for _, child := range []int{100, 200, 300, 400} {
+		f.idle(child)
+	}
+	// The relaunch is lost: nothing reaches the panes, so they stay shells.
+	inner := rexCall
+	rexCall = func(args ...string) (map[string]any, error) {
+		if args[0] == "send" {
+			return nil, errors.New("not ready")
+		}
+		return inner(args...)
+	}
+	step(children{})
+	if blockOf(t, load(), "b-claude")["kind"] != "shell" {
+		t.Fatal("expected the lost Claude pane to be recorded as a shell")
+	}
+	rexCall = inner
+	if n := relaunch(relaunchable()); n != 3 {
+		t.Errorf("relaunched %d panes from the kept record, want 3", n)
+	}
+	if f.sent["b-claude"] != "cd /w/app && claude --resume sess-1 || claude\n" {
+		t.Errorf("claude pane sent %q", f.sent["b-claude"])
 	}
 }
