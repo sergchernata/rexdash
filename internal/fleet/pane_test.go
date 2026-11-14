@@ -41,7 +41,32 @@ type fakeECS struct {
 	svcPage   int                           // ListServices page size
 	err       map[string]error              // by method
 	listPages int
-	chunks    []int // DescribeServices batch sizes
+	chunks    []int                      // DescribeServices batch sizes
+	tasks     map[string][]ecstypes.Task // by cluster; LastStatus STOPPED ones are listed as stopped
+}
+
+func (f *fakeECS) ListTasks(_ context.Context, in *ecs.ListTasksInput, _ ...func(*ecs.Options)) (*ecs.ListTasksOutput, error) {
+	if err := f.err["ListTasks"]; err != nil {
+		return nil, err
+	}
+	var arns []string
+	for _, t := range f.tasks[aws.ToString(in.Cluster)] {
+		stopped := aws.ToString(t.LastStatus) == "STOPPED"
+		if stopped == (in.DesiredStatus == ecstypes.DesiredStatusStopped) {
+			arns = append(arns, aws.ToString(t.TaskArn))
+		}
+	}
+	return &ecs.ListTasksOutput{TaskArns: arns}, nil
+}
+
+func (f *fakeECS) DescribeTasks(_ context.Context, in *ecs.DescribeTasksInput, _ ...func(*ecs.Options)) (*ecs.DescribeTasksOutput, error) {
+	out := &ecs.DescribeTasksOutput{}
+	for _, t := range f.tasks[aws.ToString(in.Cluster)] {
+		if slices.Contains(in.Tasks, aws.ToString(t.TaskArn)) {
+			out.Tasks = append(out.Tasks, t)
+		}
+	}
+	return out, nil
 }
 
 func (f *fakeECS) ListClusters(_ context.Context, in *ecs.ListClustersInput, _ ...func(*ecs.Options)) (*ecs.ListClustersOutput, error) {
@@ -549,5 +574,52 @@ func TestHotDatabaseIsAnIssue(t *testing.T) {
 	}
 	if got := strings.Join(p.issues(), ","); !strings.HasPrefix(got, "api CPU,worker 1/2,alpha") {
 		t.Errorf("issues %s", got)
+	}
+}
+
+// withScraper gives the prod cluster one service task and a worker family run as one-off
+// tasks: one running, one failed.
+func withScraper(e *fakeECS) {
+	arn := func(id string) *string { return aws.String("arn:aws:ecs:eu-west-1:123:task/prod/" + id) }
+	td := aws.String("arn:aws:ecs:eu-west-1:123:task-definition/scraper:3")
+	ago := func(s int64) *time.Time { t := time.Unix(ui.Now()-s, 0); return &t }
+	e.tasks = map[string][]ecstypes.Task{"prod": {
+		{TaskArn: arn("svc1"), Group: aws.String("service:api"), LastStatus: aws.String("RUNNING"), StartedAt: ago(9000)},
+		{TaskArn: arn("job1"), Group: aws.String("family:scraper"), TaskDefinitionArn: td, LastStatus: aws.String("RUNNING"), StartedAt: ago(60)},
+		{TaskArn: arn("job2"), Group: aws.String("family:scraper"), TaskDefinitionArn: td, LastStatus: aws.String("STOPPED"),
+			StartedAt: ago(900), StoppedAt: ago(600), Containers: []ecstypes.Container{{ExitCode: aws.Int32(2)}}},
+	}}
+}
+
+// Workers started as one-off tasks are listed after the services, and a failed run is an issue.
+func TestWorkersListedWithServices(t *testing.T) {
+	e, r, c := sample()
+	withScraper(e)
+	p := newPane(e, r, c)
+	if err := p.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	if len(p.jobs) != 1 || p.jobs[0].Family != "scraper" {
+		t.Fatalf("jobs %+v", p.jobs)
+	}
+	b := draw(p)
+	find(t, b, "prod/scraper")
+	if st := styleInRow(t, b, "prod/scraper", "1 fail"); st.Fg != ui.Red() {
+		t.Errorf("failed run drawn %v, want red", st.Fg)
+	}
+	if !strings.Contains(strings.Join(p.issues(), ","), "scraper failed") {
+		t.Errorf("issues %v", p.issues())
+	}
+
+	// Once the failure ages out and the run is clean, a running worker is work in progress.
+	e.services["prod"][0].RunningCount = 2
+	r.dbs[1].DBInstanceStatus = aws.String("available")
+	c.m["d0f"] = []float64{50 * gb}
+	e.tasks["prod"] = e.tasks["prod"][:2]
+	if err := p.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	if s := p.Status(); s.State != "working" {
+		t.Errorf("status %+v", s)
 	}
 }

@@ -2,7 +2,7 @@
 // which hands these commands off so only AWS panes pay for loading the SDK.
 //
 //	rexdash pipeline NAME [-i SECS]                    CodePipeline stages, runs, build logs
-//	rexdash infra    CLUSTER [SERVICE] [DB|-] [-i SECS]  ECS + RDS health, tasks, events (- for no DB)
+//	rexdash infra    CLUSTER [SERVICE] [DB|-] [--worker FAMILY] [-i SECS]  ECS + RDS health, tasks, events (- for no DB)
 //	rexdash fleet    [-i SECS]                         every ECS service and RDS instance
 //	rexdash billing  [-i SECS]                         AWS spend by month, projection, services
 //	rexdash terraform [BUCKET [KEY]] [-i SECS]         S3 state apply history and lock
@@ -27,7 +27,7 @@ import (
 	"rexdash/internal/ui"
 )
 
-const usage = "usage: rexdash-aws <pipeline NAME|infra CLUSTER [SERVICE] [DB|-]|fleet|billing|terraform [BUCKET [KEY]]|logs GROUP> [-i SECS] [--stream PREFIX] [--since 15m] [--hide TEXT]"
+const usage = "usage: rexdash-aws <pipeline NAME|infra CLUSTER [SERVICE] [DB|-] [--worker FAMILY]|fleet|billing|terraform [BUCKET [KEY]]|logs GROUP> [-i SECS] [--stream PREFIX] [--since 15m] [--hide TEXT]"
 
 func pane(a cli.Args) (ui.Pane, error) {
 	every := func(d time.Duration) time.Duration { return app.Every(a, d) }
@@ -50,7 +50,7 @@ func pane(a cli.Args) (ui.Pane, error) {
 			if db == "-" { // a service without a database
 				db = ""
 			}
-			return infra.New(a.Pos[0], service, db, every(60*time.Second))
+			return infra.New(a.Pos[0], service, db, a.Worker, every(60*time.Second))
 		}
 	case "logs":
 		if len(a.Pos) > 0 {

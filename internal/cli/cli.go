@@ -12,6 +12,7 @@ type Args struct {
 	Since    string
 	Hide     []string
 	Stream   string
+	Worker   string // infra: a task family run as one-off tasks
 }
 
 // Parse reads arguments (without the program name).
@@ -51,6 +52,8 @@ func Parse(argv []string) Args {
 			}
 		case "--stream":
 			a.Stream, _ = next(&i)
+		case "--worker":
+			a.Worker, _ = next(&i)
 		default:
 			a.Pos = append(a.Pos, argv[i])
 		}

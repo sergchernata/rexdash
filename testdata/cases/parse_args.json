@@ -29,7 +29,8 @@
     "embed",
     "health"
    ],
-   "stream": "phoenix/"
+   "stream": "phoenix/",
+   "worker": null
   }
  },
  {
@@ -55,7 +56,8 @@
    "repo": null,
    "since": "15m",
    "hide": [],
-   "stream": null
+   "stream": null,
+   "worker": null
   }
  },
  {
@@ -74,7 +76,8 @@
    "repo": "acme/web",
    "since": "15m",
    "hide": [],
-   "stream": null
+   "stream": null,
+   "worker": null
   }
  },
  {
@@ -89,7 +92,8 @@
    "repo": null,
    "since": "15m",
    "hide": [],
-   "stream": null
+   "stream": null,
+   "worker": null
   }
  },
  {
@@ -113,7 +117,35 @@
    "repo": "a/b",
    "since": "15m",
    "hide": [],
-   "stream": null
+   "stream": null,
+   "worker": null
+  }
+ },
+ {
+  "name": "infra with a worker",
+  "args": [
+   [
+    "infra",
+    "omni",
+    "omni",
+    "omni",
+    "--worker",
+    "omni-scraper"
+   ]
+  ],
+  "want": {
+   "cmd": "infra",
+   "pos": [
+    "omni",
+    "omni",
+    "omni"
+   ],
+   "interval": null,
+   "repo": null,
+   "since": "15m",
+   "hide": [],
+   "stream": null,
+   "worker": "omni-scraper"
   }
  }
 ]

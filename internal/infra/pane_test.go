@@ -3,6 +3,7 @@ package infra
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -28,6 +29,9 @@ type fakeECS struct {
 	listed            []ecstypes.DesiredStatus
 	describedTasks    []string
 	describedServices []string
+	jobRunning        []string // one-off tasks, listed when asked by family
+	jobStopped        []string
+	families          []string // families ListTasks was asked for
 }
 
 func (f *fakeECS) DescribeServices(_ context.Context, in *ecs.DescribeServicesInput, _ ...func(*ecs.Options)) (*ecs.DescribeServicesOutput, error) {
@@ -43,6 +47,13 @@ func (f *fakeECS) DescribeServices(_ context.Context, in *ecs.DescribeServicesIn
 }
 
 func (f *fakeECS) ListTasks(_ context.Context, in *ecs.ListTasksInput, _ ...func(*ecs.Options)) (*ecs.ListTasksOutput, error) {
+	if in.Family != nil {
+		f.families = append(f.families, *in.Family)
+		if in.DesiredStatus == ecstypes.DesiredStatusRunning {
+			return &ecs.ListTasksOutput{TaskArns: f.jobRunning}, nil
+		}
+		return &ecs.ListTasksOutput{TaskArns: f.jobStopped}, nil
+	}
 	f.listed = append(f.listed, in.DesiredStatus)
 	if f.listErr != nil {
 		return nil, f.listErr
@@ -58,7 +69,13 @@ func (f *fakeECS) DescribeTasks(_ context.Context, in *ecs.DescribeTasksInput, _
 	if f.tasksErr != nil {
 		return nil, f.tasksErr
 	}
-	return &ecs.DescribeTasksOutput{Tasks: f.tasks}, nil
+	out := &ecs.DescribeTasksOutput{}
+	for _, t := range f.tasks {
+		if slices.Contains(in.Tasks, aws.ToString(t.TaskArn)) {
+			out.Tasks = append(out.Tasks, t)
+		}
+	}
+	return out, nil
 }
 
 type fakeRDS struct {

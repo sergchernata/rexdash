@@ -76,6 +76,7 @@ type ecsAPI interface {
 	ListClusters(context.Context, *ecs.ListClustersInput, ...func(*ecs.Options)) (*ecs.ListClustersOutput, error)
 	ListServices(context.Context, *ecs.ListServicesInput, ...func(*ecs.Options)) (*ecs.ListServicesOutput, error)
 	DescribeServices(context.Context, *ecs.DescribeServicesInput, ...func(*ecs.Options)) (*ecs.DescribeServicesOutput, error)
+	infra.TaskAPI
 }
 
 type rdsAPI interface {
@@ -95,6 +96,7 @@ type Fleet struct {
 	rds    rdsAPI
 	cw     cwAPI
 	svcs   []svc
+	jobs   []infra.Job // task families run as one-off tasks, like workers
 	dbs    []db
 	params infra.ConnParams
 	m      map[string][]float64
@@ -159,6 +161,11 @@ func (p *Fleet) issues() []string {
 			}
 		}
 	}
+	for _, j := range p.jobs {
+		if j.Failed > 0 {
+			out = append(out, j.Family+" failed")
+		}
+	}
 	for i, d := range p.dbs {
 		if d.status != "available" && d.status != "stopped" {
 			out = append(out, d.id+" "+d.status)
@@ -192,7 +199,14 @@ func (p *Fleet) loadECS(ctx context.Context) error {
 		}
 	}
 	var svcs []svc
+	var jobs []infra.Job
 	for _, c := range clusters {
+		// Tasks that belong to no service: workers another app starts as it needs them.
+		ts, err := infra.ListTasks(ctx, p.ecs, c, "")
+		if err != nil {
+			return err
+		}
+		jobs = append(jobs, infra.Jobs(c, ts)...)
 		var arns []string
 		sp := ecs.NewListServicesPaginator(p.ecs, &ecs.ListServicesInput{Cluster: aws.String(c)})
 		for sp.HasMorePages() {
@@ -225,6 +239,7 @@ func (p *Fleet) loadECS(ctx context.Context) error {
 	}
 	slices.SortStableFunc(svcs, func(a, b svc) int { return cmp.Or(cmp.Compare(a.cluster, b.cluster), cmp.Compare(a.name, b.name)) })
 	p.svcs = svcs
+	p.jobs = jobs
 	return nil
 }
 
@@ -335,6 +350,11 @@ func (p *Fleet) Status() ui.Status {
 			state = "working"
 		}
 	}
+	for _, j := range p.jobs {
+		if j.Running > 0 {
+			state = "working"
+		}
+	}
 	return ui.Status{State: state, Msg: fmt.Sprintf("%d services · %d DBs · healthy", len(p.svcs), len(p.dbs))}
 }
 
@@ -377,7 +397,7 @@ func (p *Fleet) Draw(b *ui.Buffer, area ui.Rect) {
 		ui.EmptyState(b, area, CUBES.S(), ui.Muted(), "Loading services and databases…", "")
 		return
 	}
-	ecsH := min(len(p.svcs)+3, max(area.H-5, 0))
+	ecsH := min(len(p.svcs)+len(p.jobs)+3, max(area.H-5, 0))
 	parts := ui.Vertical(area, 0, ui.Len(ecsH), ui.Min(4))
 	muted := ui.Fg(ui.Muted())
 	sel := func(i int) ui.Style {
@@ -424,6 +444,35 @@ func (p *Fleet) Draw(b *ui.Buffer, area ui.Rect) {
 			pctCell(mem, mok, p.m[fmt.Sprintf("s%dm", i)]),
 			ui.LT("r"+s.rev, muted),
 			ui.LT(deployed, muted),
+		}})
+	}
+	// Workers: running count, no CPU or memory (one-off tasks have no service metrics), and how
+	// the runs ECS still lists (about the last hour) ended.
+	for _, j := range p.jobs {
+		icon, color := ui.PENDING.S(), ui.Muted()
+		if j.Running > 0 {
+			icon, color = ui.RUNNING.S(), ui.Yellow()
+		}
+		ended := ui.LT("", muted)
+		switch {
+		case j.Failed > 0:
+			icon, color = ui.FAIL.S(), ui.Red()
+			ended = ui.LT(fmt.Sprintf("%d fail", j.Failed), ui.Fg(ui.Red()))
+		case j.OK > 0:
+			ended = ui.LT(fmt.Sprintf("%d ok", j.OK), ui.Fg(ui.Green()))
+		}
+		name := ui.L(ui.T(j.Family))
+		if j.Cluster != j.Family {
+			name = ui.L(ui.C(j.Cluster+"/", ui.Muted()), ui.T(j.Family))
+		}
+		rows = append(rows, ui.Row{Cells: []ui.Line{
+			ui.LT(icon, ui.Fg(color)),
+			name,
+			ui.LT(fmt.Sprintf("%d", j.Running), ui.Fg(color)),
+			ui.LT("  — worker", muted),
+			ui.LT("  —", muted),
+			ui.LT("r"+j.Rev, muted),
+			ended,
 		}})
 	}
 	ui.Table{

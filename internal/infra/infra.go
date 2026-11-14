@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"slices"
 	"strings"
 	"time"
 
@@ -34,6 +33,7 @@ var (
 	PLAY    = ui.Ic{Glyph: "", Plain: "▶"}
 	STOP    = ui.Ic{Glyph: "", Plain: "■"}
 	HISTORY = ui.Ic{Glyph: "", Plain: ""}
+	GEAR    = ui.Ic{Glyph: "", Plain: ""}
 	HEART   = ui.Ic{Glyph: "", Plain: "♥"}
 )
 
@@ -138,6 +138,13 @@ type task struct {
 	id, status, health string
 	started, stopped   int64
 	reason             string
+	ok                 bool // its container exited 0
+	cancelled          bool // stopped by hand
+}
+
+// finished is whether the task has stopped or is stopping.
+func (t task) finished() bool {
+	return t.stopped > 0 || t.status == "STOPPED" || t.status == "DEPROVISIONING" || t.status == "STOPPING"
 }
 
 type svc struct {
@@ -179,6 +186,8 @@ type Infra struct {
 	ui.Base
 	every                time.Duration
 	cluster, service, db string
+	worker               string // a task family run as one-off tasks, shown with the service
+	job                  *Job
 	region               string
 	ecs                  ecsAPI
 	rds                  rdsAPI
@@ -193,14 +202,14 @@ type Infra struct {
 	st                   ui.TableState
 }
 
-func New(cluster, service, db string, every time.Duration) (ui.Pane, error) {
+func New(cluster, service, db, worker string, every time.Duration) (ui.Pane, error) {
 	cfg, err := awsx.Config(context.Background())
 	if err != nil {
 		return nil, err
 	}
 	return &Infra{
 		every:   every,
-		cluster: cluster, service: service, db: db,
+		cluster: cluster, service: service, db: db, worker: worker,
 		region: Region(cfg),
 		ecs:    ecs.NewFromConfig(cfg),
 		rds:    rds.NewFromConfig(cfg),
@@ -316,52 +325,16 @@ func (p *Infra) ecsState(ctx context.Context) error {
 		}
 		arns = append(arns, r.TaskArns...)
 	}
-	// DescribeTasks takes at most 100.
-	arns = arns[:min(len(arns), 100)]
-	p.tasks = p.tasks[:0]
-	if len(arns) > 0 {
-		r, err := p.ecs.DescribeTasks(ctx, &ecs.DescribeTasksInput{Cluster: &p.cluster, Tasks: arns})
-		if err != nil {
-			return Err(err)
-		}
-		for _, t := range r.Tasks {
-			var exit, reason string
-			if len(t.Containers) > 0 {
-				c := t.Containers[0]
-				if c.ExitCode != nil {
-					exit = fmt.Sprintf("exit %d ", *c.ExitCode)
-				}
-				reason = aws.ToString(c.Reason)
-			}
-			if t.StoppedReason != nil {
-				reason = *t.StoppedReason
-			}
-			arn := aws.ToString(t.TaskArn)
-			id := arn[strings.LastIndex(arn, "/")+1:]
-			if r := []rune(id); len(r) > 8 {
-				id = string(r[:8])
-			}
-			p.tasks = append(p.tasks, task{
-				id:      id,
-				status:  aws.ToString(t.LastStatus),
-				health:  string(t.HealthStatus),
-				started: Secs(t.StartedAt),
-				stopped: Secs(t.StoppedAt),
-				reason:  strings.TrimSpace(exit + reason),
-			})
-		}
-		// Running first, newest first.
-		slices.SortStableFunc(p.tasks, func(a, b task) int {
-			ar, br := a.status == "RUNNING", b.status == "RUNNING"
-			if ar != br {
-				if ar {
-					return -1
-				}
-				return 1
-			}
-			return int(b.started - a.started)
-		})
+	// One batch is plenty for a service: running tasks come first.
+	ts, err := describeTasks(ctx, p.ecs, p.cluster, arns[:min(len(arns), 100)])
+	if err != nil {
+		return err
 	}
+	p.tasks = p.tasks[:0]
+	for _, t := range ts {
+		p.tasks = append(p.tasks, toTask(t))
+	}
+	sortTasks(p.tasks)
 	ui.Clamp(&p.st.Sel, len(p.events))
 	return nil
 }
@@ -509,11 +482,22 @@ func (p *Infra) Status() ui.Status {
 			hot = true
 		}
 	}
+	working := s.pending > 0 || s.rollout == "IN_PROGRESS"
+	if j := p.job; j != nil {
+		if j.Running > 0 {
+			msg += fmt.Sprintf(" · %s %d running", j.Family, j.Running)
+			working = true
+		}
+		if j.Failed > 0 {
+			msg += fmt.Sprintf(" · %s %d failed", j.Family, j.Failed)
+			hot = true
+		}
+	}
 	state := "idle"
 	switch {
 	case s.running < s.desired || hot:
 		state = "error"
-	case s.pending > 0 || s.rollout == "IN_PROGRESS":
+	case working:
 		state = "working"
 	}
 	return ui.Status{State: state, Msg: msg}
@@ -550,6 +534,16 @@ func (p *Infra) Refresh() error {
 	}
 	if err := p.ecsState(ctx); err != nil {
 		return err
+	}
+	if p.worker != "" {
+		ts, err := ListTasks(ctx, p.ecs, p.cluster, p.worker)
+		if err != nil {
+			return err
+		}
+		p.job = &Job{Cluster: p.cluster, Family: p.worker}
+		if jobs := Jobs(p.cluster, ts); len(jobs) > 0 {
+			p.job = &jobs[0]
+		}
 	}
 	return p.metrics(ctx)
 }
@@ -674,52 +668,81 @@ func (p *Infra) drawDB(b *ui.Buffer, da ui.Rect, pct func(string) (*float64, *fl
 
 }
 
+// taskTable lists tasks, running first. For a worker a clean exit is a success, shown with
+// how long the run took; for a service any stopped task is drawn as a problem.
+func taskTable(b *ui.Buffer, area ui.Rect, block *ui.Panel, tasks []task, worker bool) {
+	muted := ui.Fg(ui.Muted())
+	now := ui.Now()
+	var rows []ui.Row
+	for _, t := range tasks {
+		icon, color := ui.RUNNING.S(), ui.Yellow()
+		switch {
+		case t.status == "RUNNING":
+			icon, color = PLAY.S(), ui.Green()
+		case worker && t.finished() && t.ok:
+			icon, color = ui.OK.S(), ui.Green()
+		case worker && t.finished() && t.cancelled:
+			icon, color = STOP.S(), ui.Muted()
+		case t.status == "STOPPED":
+			icon, color = STOP.S(), ui.Red()
+		}
+		detail := t.reason
+		switch {
+		case t.status == "RUNNING":
+			detail = "up " + ui.Dur(now-t.started)
+		case worker && t.ok && t.stopped > 0 && t.started > 0:
+			detail = fmt.Sprintf("took %s · %s ago", ui.Dur(t.stopped-t.started), ui.Ago(t.stopped))
+		case t.stopped > 0:
+			detail = ui.Ago(t.stopped) + " ago · " + t.reason
+		}
+		status := ui.L(ui.C(strings.ToLower(t.status), color))
+		switch t.health {
+		case "HEALTHY":
+			status.Spans = append(status.Spans, ui.C(" "+HEART.S(), ui.Green()))
+		case "UNHEALTHY":
+			status.Spans = append(status.Spans, ui.C(" "+HEART.S(), ui.Red()))
+		}
+		rows = append(rows, ui.R(
+			ui.LT(icon, ui.Fg(color)),
+			ui.LT(t.id, muted),
+			status,
+			ui.LT(ui.Local(t.started, "Jan 02 15:04"), muted),
+			ui.LT(detail, ui.Style{}),
+		))
+	}
+	ui.Table{
+		Cols:    []ui.Constraint{ui.Len(1), ui.Len(8), ui.Len(10), ui.Len(12), ui.Min(8)},
+		Header:  []ui.Line{{}, ui.LT("Task", ui.Style{}), ui.LT("Status", ui.Style{}), ui.LT("Started", ui.Style{}), {}},
+		Rows:    rows,
+		Spacing: 2,
+		Block:   block,
+	}.Draw(b, area, nil)
+}
+
 func (p *Infra) drawTasks(b *ui.Buffer, la ui.Rect) {
 	muted := ui.Fg(ui.Muted())
 	halves := ui.Horizontal(la, 1, ui.Fill(1), ui.Fill(1))
 	ta, va := halves[0], halves[1]
 	block := ui.Panel{Title: ui.LT(fmt.Sprintf(" %s Tasks ", BOX.S()), ui.Style{})}
+	if j := p.job; j != nil {
+		// The service's tasks take the rows they need (up to half); the worker gets the rest.
+		h := min(max(len(p.tasks), 1)+3, ta.H/2)
+		col := ui.Vertical(ta, 0, ui.Len(h), ui.Min(3))
+		ta = col[0]
+		wb := ui.Panel{
+			Title: ui.LT(fmt.Sprintf(" %s Worker %s ", GEAR.S(), j.Family), ui.Style{}),
+			Right: ui.LT(fmt.Sprintf(" %s · last hour ", j.Summary()), muted),
+		}
+		if len(j.tasks) == 0 {
+			ui.EmptyState(b, wb.Draw(b, col[1]), GEAR.S(), ui.Muted(), "No runs in the last hour", "")
+		} else {
+			taskTable(b, col[1], &wb, j.tasks, true)
+		}
+	}
 	if len(p.tasks) == 0 {
 		ui.EmptyState(b, block.Draw(b, ta), BOX.S(), ui.Muted(), "No tasks", "")
 	} else {
-		now := ui.Now()
-		var rows []ui.Row
-		for _, t := range p.tasks {
-			running := t.status == "RUNNING"
-			icon, color := ui.RUNNING.S(), ui.Yellow()
-			if running {
-				icon, color = PLAY.S(), ui.Green()
-			} else if t.status == "STOPPED" {
-				icon, color = STOP.S(), ui.Red()
-			}
-			detail := t.reason
-			if running {
-				detail = "up " + ui.Dur(now-t.started)
-			} else if t.stopped > 0 {
-				detail = ui.Ago(t.stopped) + " ago · " + t.reason
-			}
-			status := ui.L(ui.C(strings.ToLower(t.status), color))
-			switch t.health {
-			case "HEALTHY":
-				status.Spans = append(status.Spans, ui.C(" "+HEART.S(), ui.Green()))
-			case "UNHEALTHY":
-				status.Spans = append(status.Spans, ui.C(" "+HEART.S(), ui.Red()))
-			}
-			rows = append(rows, ui.R(
-				ui.LT(icon, ui.Fg(color)),
-				ui.LT(t.id, muted),
-				status,
-				ui.LT(ui.Local(t.started, "Jan 02 15:04"), muted),
-				ui.LT(detail, ui.Style{}),
-			))
-		}
-		ui.Table{
-			Cols:    []ui.Constraint{ui.Len(1), ui.Len(8), ui.Len(10), ui.Len(12), ui.Min(8)},
-			Header:  []ui.Line{{}, ui.LT("Task", ui.Style{}), ui.LT("Status", ui.Style{}), ui.LT("Started", ui.Style{}), {}},
-			Rows:    rows,
-			Spacing: 2,
-			Block:   &block,
-		}.Draw(b, ta, nil)
+		taskTable(b, ta, &block, p.tasks, false)
 	}
 
 	var rows []ui.Row
