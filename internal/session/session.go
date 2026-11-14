@@ -187,7 +187,8 @@ func classify(fg int, procs map[int]proc, cwd string) map[string]any {
 				if d == "" {
 					d = cwd
 				}
-				return map[string]any{"kind": "claude", "session": id, "cwd": d}
+				// "conversation", not "session": that key is the pane's Rex session.
+				return map[string]any{"kind": "claude", "conversation": id, "cwd": d}
 			}
 		}
 		if p := readJSON(filepath.Join(paneDir(), fmt.Sprintf("%d.json", pid))); p != nil {
@@ -216,8 +217,8 @@ func relaunchCommand(v map[string]any) (string, bool, bool) {
 	}
 	switch v["kind"] {
 	case "claude":
-		id, ok := v["session"].(string)
-		if !ok {
+		id := conversation(v)
+		if id == "" {
 			return "", false, false
 		}
 		// A Claude pane nobody typed in has no saved conversation: start a fresh one instead.
@@ -260,6 +261,40 @@ func relaunchCommand(v map[string]any) (string, bool, bool) {
 		return cd + cmd, safeToRun[filepath.Base(prog)], true
 	}
 	return "", false, false
+}
+
+// conversation is a Claude pane's conversation id. Older records kept it under "session",
+// overwriting the pane's Rex session; a Rex session id starts with "session:".
+func conversation(v map[string]any) string {
+	if id := str(v["conversation"]); id != "" {
+		return id
+	}
+	if id := str(v["session"]); id != "" && !strings.HasPrefix(id, "session:") {
+		return id
+	}
+	return ""
+}
+
+// sessionsOf maps each live block to its Rex session, so a relaunch doesn't depend on the record for it.
+func sessionsOf() map[string]string {
+	m := map[string]string{}
+	sessions, err := rexCall("session", "ls", "--json")
+	if err != nil {
+		return m
+	}
+	list, _ := sessions["sessions"].([]any)
+	for _, x := range list {
+		sid := str(asMap(x)["session_id"])
+		bl, err := rexCall("block", "ls", "-s", sid, "--json")
+		if err != nil {
+			continue
+		}
+		bs, _ := bl["blocks"].([]any)
+		for _, b := range bs {
+			m[str(asMap(b)["block_id"])] = sid
+		}
+	}
+	return m
 }
 
 // children maps block id → the pid Rex started in it; stable while the block lives,
@@ -404,6 +439,7 @@ func asMap(v any) map[string]any { m, _ := v.(map[string]any); return m }
 // relaunch starts each recorded program in its pane, if that pane is now an idle shell.
 func relaunch(snap map[string]any) int {
 	procs := listProcs()
+	live := sessionsOf()
 	n := 0
 	blocks, _ := snap["blocks"].(map[string]any)
 	for bid, x := range blocks {
@@ -412,7 +448,10 @@ func relaunch(snap map[string]any) int {
 		if !ok {
 			continue
 		}
-		sid := str(v["session"])
+		sid, ok := live[bid]
+		if !ok {
+			continue // the pane is gone
+		}
 		p, err := rexCall("block", "call", "-s", sid, "-b", bid, "process")
 		if err != nil {
 			continue

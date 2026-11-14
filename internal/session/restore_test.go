@@ -28,7 +28,7 @@ func TestCaptureRecordsWhatEachPaneRuns(t *testing.T) {
 		t.Errorf("instance %v", snap["instance"])
 	}
 	c := blockOf(t, snap, "b-claude")
-	if c["kind"] != "claude" || c["session"] != "sess-1" || c["cwd"] != "/w/app" || c["label"] != "shell" {
+	if c["kind"] != "claude" || c["conversation"] != "sess-1" || c["session"] != "S1" || c["cwd"] != "/w/app" || c["label"] != "shell" {
 		t.Errorf("claude pane recorded as %v", c)
 	}
 	d := blockOf(t, snap, "b-dash")
@@ -298,7 +298,7 @@ func TestCaptureFindsClaudeBehindASubshell(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c := blockOf(t, snap, "b-claude"); c["kind"] != "claude" || c["session"] != "sess-1" {
+	if c := blockOf(t, snap, "b-claude"); c["kind"] != "claude" || c["conversation"] != "sess-1" {
 		t.Errorf("claude behind a subshell recorded as %v", c)
 	}
 }
@@ -349,5 +349,21 @@ func TestRelaunchUsesRecordFromBeforeRestart(t *testing.T) {
 	}
 	if f.sent["b-claude"] != "cd /w/app && claude --resume sess-1 || claude\n" {
 		t.Errorf("claude pane sent %q", f.sent["b-claude"])
+	}
+}
+
+// Records written before "conversation" had the Claude id in "session" and no Rex session:
+// the pane is still found, through Rex, and its conversation resumed.
+func TestRelaunchHandlesOlderClaudeRecords(t *testing.T) {
+	f := world(t)
+	f.idle(100)
+	old := map[string]any{"blocks": map[string]any{
+		"b-claude": map[string]any{"kind": "claude", "session": "sess-1", "cwd": "/w/app", "label": "claude"},
+	}}
+	if n := relaunch(old); n != 1 {
+		t.Fatalf("relaunched %d panes, want 1", n)
+	}
+	if f.sent["b-claude"] != "cd /w/app && claude --resume sess-1 || claude\n" {
+		t.Errorf("sent %q", f.sent["b-claude"])
 	}
 }

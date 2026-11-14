@@ -49,6 +49,9 @@ func (f *fakeRex) rex(args ...string) (map[string]any, error) {
 		}
 		return j(map[string]any{"blocks": bs}), nil
 	case args[0] == "block" && args[1] == "call":
+		if args[3] != "S1" {
+			return nil, errors.New(`session target "` + args[3] + `" not found`)
+		}
 		for _, b := range f.blocks {
 			if b.id == args[5] {
 				return j(map[string]any{"child": map[string]any{"pid": b.child}}), nil
@@ -56,6 +59,9 @@ func (f *fakeRex) rex(args ...string) (map[string]any, error) {
 		}
 		return nil, errors.New("no such block")
 	case args[0] == "send":
+		if args[2] != "S1" {
+			return nil, errors.New(`session target "` + args[2] + `" not found`)
+		}
 		f.sent[args[4]] = args[5]
 		return map[string]any{}, nil
 	}
