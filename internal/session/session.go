@@ -69,6 +69,7 @@ var (
 	rexCall   = rex
 	listProcs = processes
 	procCwds  = cwds
+	parentPid = parent
 	logf      = func(format string, a ...any) { fmt.Fprintf(os.Stderr, format, a...) }
 )
 
@@ -118,6 +119,12 @@ func processes() map[int]proc {
 		m[pid] = proc{pgid, tpgid, strings.Join(f[3:], " ")}
 	}
 	return m
+}
+
+func parent(pid int) int {
+	out, _ := exec.Command("ps", "-o", "ppid=", "-p", strconv.Itoa(pid)).Output()
+	p, _ := strconv.Atoi(strings.TrimSpace(string(out)))
+	return p
 }
 
 func cwds(pids []int) map[int]string {
@@ -379,8 +386,29 @@ func capture(kids children) (map[string]any, error) {
 		pids[i] = f.fg
 	}
 	dirs := procCwds(pids)
-	for _, f := range fgs {
-		what := classify(f.fg, procs, dirs[f.fg])
+	whats := make([]map[string]any, len(fgs))
+	for i, f := range fgs {
+		whats[i] = classify(f.fg, procs, dirs[f.fg])
+	}
+	// Another program is started again from where it was typed: its shell's folder. Its own can
+	// have moved since (yazi follows the folder being browsed).
+	shells := map[int]int{}
+	var shellPids []int
+	for i, f := range fgs {
+		if whats[i]["kind"] != "other" {
+			continue
+		}
+		if sh := parentPid(f.fg); sh > 0 && isShell(procs[sh].args) {
+			shells[i] = sh
+			shellPids = append(shellPids, sh)
+		}
+	}
+	shellDirs := procCwds(shellPids)
+	for i, f := range fgs {
+		what := whats[i]
+		if sh, ok := shells[i]; ok && shellDirs[sh] != "" {
+			what["cwd"] = shellDirs[sh]
+		}
 		m := blocks[f.block].(map[string]any)
 		for k, v := range what {
 			m[k] = v

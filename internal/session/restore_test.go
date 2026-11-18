@@ -387,3 +387,20 @@ func TestRestartedComparesServers(t *testing.T) {
 		t.Error("restart reported while Rex is down")
 	}
 }
+
+// A program that changes its own folder (yazi browsing a subfolder) is started again from the
+// folder of the shell it was typed into.
+func TestCaptureRecordsOtherProgramsAtTheirShellsFolder(t *testing.T) {
+	f := world(t)
+	f.procs[450] = proc{450, 401, "-zsh"} // the shell under the pane's login, running the dev server
+	f.parent = map[int]int{401: 450}
+	f.cwd[450] = "/w/web"
+	f.cwd[401] = "/w/web/src/deep"
+	snap, err := capture(children{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o := blockOf(t, snap, "b-dev"); o["cwd"] != "/w/web" {
+		t.Errorf("recorded at %v, want the shell's /w/web", o["cwd"])
+	}
+}

@@ -17,7 +17,8 @@ type fakeRex struct {
 	blocks   []fakeBlock
 	procs    map[int]proc
 	cwd      map[int]string
-	calls    []string // every rex invocation, joined by spaces
+	parent   map[int]int // pid → parent pid, where a test needs it
+	calls    []string    // every rex invocation, joined by spaces
 	sent     map[string]string
 }
 
@@ -112,7 +113,8 @@ func world(t *testing.T) *fakeRex {
 	write(filepath.Join(home, ".claude", "sessions", "101.json"), map[string]any{"pid": 101, "sessionId": "sess-1", "cwd": "/w/app"})
 	write(filepath.Join(paneDir(), "201.json"), map[string]any{"argv": []string{"logs", "app", "--stream", "web/"}, "env": map[string]string{"AWS_PROFILE": "prod"}, "cwd": "/w/infra"})
 
-	oldRex, oldProcs, oldCwds, oldLog := rexCall, listProcs, procCwds, logf
+	oldRex, oldProcs, oldCwds, oldParent, oldLog := rexCall, listProcs, procCwds, parentPid, logf
+	parentPid = func(pid int) int { return f.parent[pid] }
 	oldSettle, oldStartup := settle, startup
 	rexCall = f.rex
 	listProcs = func() map[int]proc { return f.procs }
@@ -128,7 +130,7 @@ func world(t *testing.T) *fakeRex {
 	logf = func(string, ...any) {}
 	settle, startup = 0, 0
 	t.Cleanup(func() {
-		rexCall, listProcs, procCwds, logf = oldRex, oldProcs, oldCwds, oldLog
+		rexCall, listProcs, procCwds, parentPid, logf = oldRex, oldProcs, oldCwds, oldParent, oldLog
 		settle, startup = oldSettle, oldStartup
 	})
 	return f
