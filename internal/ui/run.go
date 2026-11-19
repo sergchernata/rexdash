@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/fsnotify/fsevents"
@@ -67,6 +68,9 @@ func trace(msg string) {
 	}
 }
 
+// resyncEvery is how often the whole screen is repainted, not only the cells that changed.
+var resyncEvery = 5 * time.Minute
+
 // Run shows a pane until Ctrl-C. When a new build replaces this binary, it restarts into it.
 func Run(p Pane) error {
 	trace("start")
@@ -78,6 +82,8 @@ func Run(p Pane) error {
 		return err
 	}
 	trace("init done")
+	restore := quietStderr(p.Name())
+	defer restore()
 	exe, _ := os.Executable()
 	return run(scr, p, runOpts{
 		exe:        exe,
@@ -85,8 +91,42 @@ func Run(p Pane) error {
 		watchTheme: WatchTheme,
 		watchExe:   watchExe,
 		zoom:       func() { RexZoom(nil) },
-		reexec:     Reexec,
+		reexec: func(exe string, args []string) error {
+			restore() // the new process starts with the terminal as its stderr
+			return Reexec(exe, args)
+		},
 	})
+}
+
+// quietStderr points stderr at a log file while the pane is on screen. Anything written to
+// the terminal behind tcell's back (an AWS SDK warning, a library's log line) scrolls it a
+// row, and tcell, which repaints only the cells it changed, never puts the screen right.
+// It returns a function that puts stderr back; calling it again does nothing.
+func quietStderr(name string) func() {
+	logPath := filepath.Join(os.Getenv("HOME"), "Library", "Logs", "rexdash-panes.log")
+	f, err := os.OpenFile(logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return func() {}
+	}
+	defer f.Close()
+	saved, err := syscall.Dup(2)
+	if err != nil {
+		return func() {}
+	}
+	fmt.Fprintf(f, "%s pid %d %s: started\n", time.Now().Format("2006-01-02 15:04:05"), os.Getpid(), name)
+	if syscall.Dup2(int(f.Fd()), 2) != nil {
+		syscall.Close(saved)
+		return func() {}
+	}
+	done := false
+	return func() {
+		if done {
+			return
+		}
+		done = true
+		_ = syscall.Dup2(saved, 2)
+		_ = syscall.Close(saved)
+	}
 }
 
 // runOpts are Run's side effects, so tests can drive the loop on a simulation screen
@@ -139,6 +179,8 @@ func run(scr tcell.Screen, p Pane, o runOpts) error {
 	updated = "loading…"
 	upgrade := false
 	lastFree := time.Now()
+	resync := time.NewTicker(resyncEvery)
+	defer resync.Stop()
 	redraw := func() {
 		w, h := scr.Size()
 		b := NewBuffer(w, h)
@@ -188,6 +230,10 @@ loop:
 				debug.FreeOSMemory()
 				lastFree = time.Now()
 			}
+		case <-resync.C:
+			// Repaint every cell now and then, so a screen that drifted from tcell's copy
+			// (output from outside, a terminal glitch) doesn't stay broken.
+			scr.Sync()
 		case <-changed:
 			refreshNow()
 		case <-themed:
