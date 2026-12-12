@@ -404,3 +404,27 @@ func TestCaptureRecordsOtherProgramsAtTheirShellsFolder(t *testing.T) {
 		t.Errorf("recorded at %v, want the shell's /w/web", o["cwd"])
 	}
 }
+
+func TestSaveOnNewServerKeepsTheRecordFromBefore(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	old := map[string]any{"instance": "A", "blocks": map[string]any{"b1": map[string]any{"kind": "rexdash"}}}
+	if err := save(old); err != nil {
+		t.Fatal(err)
+	}
+	if err := save(map[string]any{"instance": "A", "blocks": map[string]any{}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(beforeRestartPath()); err == nil {
+		t.Fatal("same server: nothing should be kept")
+	}
+	if err := save(old); err != nil {
+		t.Fatal(err)
+	}
+	if err := save(map[string]any{"instance": "B", "blocks": map[string]any{"b1": map[string]any{"kind": "shell"}}}); err != nil {
+		t.Fatal(err)
+	}
+	kept := readJSON(beforeRestartPath())
+	if str(kept["instance"]) != "A" || len(asMap(kept["blocks"])) != 1 || str(asMap(asMap(kept["blocks"])["b1"])["kind"]) != "rexdash" {
+		t.Fatalf("kept %v, want the record from server A", kept)
+	}
+}

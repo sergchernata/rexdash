@@ -421,6 +421,11 @@ func save(snap map[string]any) error {
 	if err := os.MkdirAll(cacheDir(), 0o755); err != nil {
 		return err
 	}
+	// The first record on a new server replaces the one taken before the restart: keep that one,
+	// so a pane whose program didn't come back can still be relaunched from it.
+	if prev := load(); prev != nil && str(prev["instance"]) != "" && str(prev["instance"]) != str(snap["instance"]) {
+		keepBeforeRestart()
+	}
 	b, err := json.MarshalIndent(snap, "", "  ")
 	if err != nil {
 		return err
@@ -646,7 +651,7 @@ func plistXML(exe, rexPath, homeDir string) string {
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>10</integer>
-  <key>ProcessType</key><string>Background</string>
+  <key>ProcessType</key><string>Standard</string>
   <key>StandardErrorPath</key><string>%s/Library/Logs/rexdash-session.log</string>
 </dict>
 </plist>
