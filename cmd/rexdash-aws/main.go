@@ -7,6 +7,7 @@
 //	rexdash billing  [-i SECS]                         AWS spend by month, projection, services
 //	rexdash terraform [BUCKET [KEY]] [-i SECS]         S3 state apply history and lock
 //	rexdash logs     GROUP [--stream PREFIX] [--since 15m] [--hide TEXT]...  CloudWatch live tail
+//	rexdash media    [ENV [CLUSTER [LOG_GROUP]]] [-i SECS]  media_worker fleet: workers, queue, stuck jobs, video speeds
 //
 // AWS uses the normal credential chain (AWS_PROFILE, AWS_REGION, ~/.aws).
 package main
@@ -22,12 +23,13 @@ import (
 	"rexdash/internal/fleet"
 	"rexdash/internal/infra"
 	"rexdash/internal/logs"
+	"rexdash/internal/media"
 	"rexdash/internal/pipeline"
 	"rexdash/internal/tfstate"
 	"rexdash/internal/ui"
 )
 
-const usage = "usage: rexdash-aws <pipeline NAME|infra CLUSTER [SERVICE] [DB|-] [--worker FAMILY]|fleet|billing|terraform [BUCKET [KEY]]|logs GROUP> [-i SECS] [--stream PREFIX] [--since 15m] [--hide TEXT]"
+const usage = "usage: rexdash-aws <pipeline NAME|infra CLUSTER [SERVICE] [DB|-] [--worker FAMILY]|fleet|billing|terraform [BUCKET [KEY]]|logs GROUP|media [ENV [CLUSTER [LOG_GROUP]]]> [-i SECS] [--stream PREFIX] [--since 15m] [--hide TEXT]"
 
 func pane(a cli.Args) (ui.Pane, error) {
 	every := func(d time.Duration) time.Duration { return app.Every(a, d) }
@@ -52,6 +54,8 @@ func pane(a cli.Args) (ui.Pane, error) {
 			}
 			return infra.New(a.Pos[0], service, db, a.Worker, every(60*time.Second))
 		}
+	case "media":
+		return media.New(pos(0, "production"), pos(1, "flow"), pos(2, "media-worker"), every(60*time.Second))
 	case "logs":
 		if len(a.Pos) > 0 {
 			return logs.New(a.Pos[0], a.Stream, a.Since, a.Hide)

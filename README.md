@@ -18,6 +18,7 @@ make test             # unit, shared-case and end-to-end tests
 | `rexdash pipeline NAME` | CodePipeline stages, runs, actions and build logs |
 | `rexdash logs GROUP [--stream PREFIX] [--since 15m] [--hide TEXT]` | CloudWatch live tail |
 | `rexdash infra CLUSTER [SERVICE] [DB\|-] [--worker FAMILY]` | one ECS service and its RDS database (`-` for a service without one); `--worker` adds a task family run as one-off tasks, with its recent runs |
+| `rexdash media [ENV [CLUSTER [LOG_GROUP]]]` | media_worker video fleet: workers (Spot/on-demand), CPU, memory, queue depth, scaling, stuck jobs, throughput and speed per video from the worker's log lines (defaults: `production flow media-worker`) |
 | `rexdash fleet` | every ECS service, worker (one-off task family) and RDS instance |
 | `rexdash billing` | spend by month, this month's projection, services (Cost Explorer, cached 6h) |
 | `rexdash terraform [BUCKET [KEY]]` | S3 state write history, changes per write, lock |

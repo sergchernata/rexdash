@@ -62,7 +62,7 @@ func Parse(argv []string) Args {
 }
 
 // awsCommands are the panes that need the AWS SDK; they live in rexdash-aws.
-var awsCommands = map[string]bool{"pipeline": true, "infra": true, "fleet": true, "billing": true, "terraform": true, "logs": true}
+var awsCommands = map[string]bool{"pipeline": true, "infra": true, "fleet": true, "billing": true, "terraform": true, "logs": true, "media": true}
 
 // IsAWS reports whether cmd is an AWS pane.
 func IsAWS(cmd string) bool { return awsCommands[cmd] }

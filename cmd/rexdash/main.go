@@ -7,7 +7,7 @@
 //	rexdash builds   [-i SECS]                         Expo EAS builds
 //	rexdash session  <agent|save|relaunch|install|uninstall>  bring panes back after a Rex restart
 //
-// AWS panes (pipeline, infra, fleet, billing, terraform, logs) run as rexdash-aws: this
+// AWS panes (pipeline, infra, fleet, billing, terraform, logs, media) run as rexdash-aws: this
 // binary hands them off in place, so it never loads the AWS SDK itself.
 //
 // GitHub uses GH_TOKEN / GITHUB_TOKEN, else `gh auth token`.
@@ -30,7 +30,7 @@ import (
 	"rexdash/internal/ui"
 )
 
-const usage = "usage: rexdash <git|prs|ci|eas|builds|session CMD|pipeline NAME|infra CLUSTER [SERVICE] [DB|-] [--worker FAMILY]|fleet|billing|terraform [BUCKET [KEY]]|logs GROUP> [-i SECS] [-r OWNER/REPO] [--stream PREFIX] [--since 15m] [--hide TEXT]"
+const usage = "usage: rexdash <git|prs|ci|eas|builds|session CMD|pipeline NAME|infra CLUSTER [SERVICE] [DB|-] [--worker FAMILY]|fleet|billing|terraform [BUCKET [KEY]]|logs GROUP|media [ENV [CLUSTER [LOG_GROUP]]]> [-i SECS] [-r OWNER/REPO] [--stream PREFIX] [--since 15m] [--hide TEXT]"
 
 // awsBinary is rexdash-aws next to this binary, else on PATH.
 func awsBinary() (string, error) {
