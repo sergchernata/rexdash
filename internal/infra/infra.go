@@ -102,6 +102,19 @@ func Query(id, ns, name string, dims []Dim, stat string, period int32, ret bool)
 }
 
 // Err shortens an SDK error to the service's code and message.
+// NotFound is whether err is AWS saying the thing asked for doesn't exist.
+func NotFound(err error) bool {
+	var ae smithy.APIError
+	if !errors.As(err, &ae) {
+		return false
+	}
+	switch ae.ErrorCode() {
+	case "DBInstanceNotFound", "DBInstanceNotFoundFault", "ClusterNotFoundException", "ServiceNotFoundException":
+		return true
+	}
+	return false
+}
+
 func Err(err error) error {
 	var ae smithy.APIError
 	if errors.As(err, &ae) {
@@ -148,6 +161,7 @@ func (t task) finished() bool {
 }
 
 type svc struct {
+	gone                      bool // the service was deleted: the app is turned off
 	running, desired, pending int32
 	rollout                   string
 	deployed                  int64
@@ -155,6 +169,7 @@ type svc struct {
 }
 
 type dbInfo struct {
+	gone                  bool // the instance was deleted
 	status, class, engine string
 	allocated, max        float64
 	conns                 ConnLimit // max_connections, when known
@@ -288,11 +303,14 @@ func (p *Infra) metrics(ctx context.Context) error {
 
 func (p *Infra) ecsState(ctx context.Context) error {
 	r, err := p.ecs.DescribeServices(ctx, &ecs.DescribeServicesInput{Cluster: &p.cluster, Services: []string{p.service}})
-	if err != nil {
+	if err != nil && !NotFound(err) {
 		return Err(err)
 	}
-	if len(r.Services) == 0 {
-		return fmt.Errorf("service %s not found", p.service)
+	// A deleted service (or cluster) is an app that's turned off, not a failure.
+	if err != nil || len(r.Services) == 0 || aws.ToString(r.Services[0].Status) == "INACTIVE" {
+		p.svc = &svc{gone: true}
+		p.events, p.tasks = p.events[:0], p.tasks[:0]
+		return nil
 	}
 	s := r.Services[0]
 	v := &svc{running: s.RunningCount, desired: s.DesiredCount, pending: s.PendingCount}
@@ -344,6 +362,10 @@ func (p *Infra) dbState(ctx context.Context) error {
 		return nil
 	}
 	r, err := p.rds.DescribeDBInstances(ctx, &rds.DescribeDBInstancesInput{DBInstanceIdentifier: &p.db})
+	if NotFound(err) {
+		p.dbi = &dbInfo{gone: true}
+		return nil
+	}
 	if err != nil {
 		return Err(err)
 	}
@@ -366,6 +388,8 @@ func (p *Infra) dbState(ctx context.Context) error {
 	}
 	return nil
 }
+
+func (p *Infra) dbGone() bool { return p.dbi != nil && p.dbi.gone }
 
 // dbStorage is (percent used, used GB, allocated GB).
 func (p *Infra) dbStorage() (pct, used, alloc float64, ok bool) {
@@ -463,7 +487,17 @@ func (p *Infra) Status() ui.Status {
 	if s == nil {
 		return ui.Status{State: "working", Msg: "loading"}
 	}
+	if s.gone {
+		msg := "off · service deleted"
+		if p.dbGone() {
+			msg += " · DB deleted"
+		}
+		return ui.Status{State: "idle", Msg: msg}
+	}
 	msg := fmt.Sprintf("%d/%d tasks", s.running, s.desired)
+	if p.dbGone() {
+		msg += " · DB deleted"
+	}
 	hot := false
 	for _, k := range [][2]string{{"cpu", "CPU"}, {"mem", "MEM"}} {
 		if v, ok := p.last(k[0]); ok {
@@ -535,7 +569,7 @@ func (p *Infra) Refresh() error {
 	if err := p.ecsState(ctx); err != nil {
 		return err
 	}
-	if p.worker != "" {
+	if p.worker != "" && !p.svc.gone {
 		ts, err := ListTasks(ctx, p.ecs, p.cluster, p.worker)
 		if err != nil {
 			return err
@@ -572,7 +606,9 @@ func (p *Infra) Draw(b *ui.Buffer, area ui.Rect) {
 
 	// ECS service
 	right := ui.LT(" loading… ", muted)
-	if s := p.svc; s != nil {
+	if s := p.svc; s != nil && s.gone {
+		right = ui.LT(" off · service deleted ", muted)
+	} else if s != nil {
 		ok := s.running >= s.desired && s.pending == 0
 		icon, color := ui.FAIL.S(), ui.Red()
 		if ok {
@@ -618,7 +654,9 @@ func (p *Infra) Draw(b *ui.Buffer, area ui.Rect) {
 
 func (p *Infra) drawDB(b *ui.Buffer, da ui.Rect, pct func(string) (*float64, *float64)) {
 	right := ui.Line{}
-	if d := p.dbi; d != nil {
+	if d := p.dbi; d != nil && d.gone {
+		right = ui.LT(" deleted ", ui.Fg(ui.Muted()))
+	} else if d != nil {
 		color := ui.Yellow()
 		if d.status == "available" {
 			color = ui.Green()

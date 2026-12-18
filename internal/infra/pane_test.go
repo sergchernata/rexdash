@@ -466,7 +466,6 @@ func TestRefreshErrors(t *testing.T) {
 	}{
 		{"rds", func(_ *fakeECS, r *fakeRDS, _ *fakeCW) { r.err = apiErr }, "AccessDenied: nope"},
 		{"describe services", func(e *fakeECS, _ *fakeRDS, _ *fakeCW) { e.descErr = apiErr }, "AccessDenied: nope"},
-		{"service missing", func(e *fakeECS, _ *fakeRDS, _ *fakeCW) { e.svc = nil }, "service app not found"},
 		{"list tasks", func(e *fakeECS, _ *fakeRDS, _ *fakeCW) { e.listErr = apiErr }, "AccessDenied: nope"},
 		{"describe tasks", func(e *fakeECS, _ *fakeRDS, _ *fakeCW) { e.tasksErr = apiErr }, "AccessDenied: nope"},
 		{"metrics", func(_ *fakeECS, _ *fakeRDS, c *fakeCW) { c.err = apiErr }, "AccessDenied: nope"},
